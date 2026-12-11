@@ -1,5 +1,10 @@
 # semrel-api
 
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![CI](https://github.com/SemRels/semrel-api/actions/workflows/ci.yml/badge.svg)](https://github.com/SemRels/semrel-api/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/SemRels/semrel-api/badge)](https://scorecard.dev/viewer/?uri=github.com/SemRels/semrel-api)
+[![REUSE status](https://api.reuse.software/badge/github.com/SemRels/semrel-api)](https://api.reuse.software/info/github.com/SemRels/semrel-api)
+
 Shared proto and gRPC API definitions for [semrel](https://github.com/SemRels/semrel) plugins.
 
 > **Note**: The current semrel plugin architecture communicates via **environment variables and subprocess execution** — not gRPC. This repository contains the proto definitions for reference and potential future use.

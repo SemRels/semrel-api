@@ -32,7 +32,26 @@ message Commit {
   int64 timestamp = 6;
 }
 
+// Contributor describes one author of the commits in a release. Mirrors the
+// entries of the legacy SEMREL_CONTRIBUTORS JSON array.
+message Contributor {
+  string name = 1;
+  string email = 2;
+  int32 commits = 3;
+  bool first_contribution = 4;
+}
+
+// ExecutionReport carries what a plugin produced besides its typed result.
+message ExecutionReport {
+  // Human-readable output; what a legacy plugin wrote to stdout.
+  string output = 1;
+  // Optional machine-readable dry-run summary encoded as a JSON object.
+  string summary_json = 2;
+}
+
 // ReleaseContext carries the full context of an in-progress release.
+// Fields 10-19 mirror the legacy SEMREL_* environment variables so that
+// plugins can map between both protocols without loss.
 message ReleaseContext {
   string repo_owner = 1;
   string repo_name = 2;
@@ -42,7 +61,62 @@ message ReleaseContext {
   SemanticVersion next_version = 6;
   repeated Commit commits = 7;
   bool dry_run = 8;
+  // Plugin args from the configuration, stringified exactly like the
+  // SEMREL_PLUGIN_<KEY> environment values.
   map<string, string> config = 9;
+  // Current version/tag before this release (SEMREL_CURRENT_VERSION).
+  string current_version = 10;
+  // Next version without tag prefix (SEMREL_VERSION / SEMREL_NEXT_VERSION).
+  string version = 11;
+  // Next tag name including the prefix (SEMREL_TAG_NAME).
+  string tag_name = 12;
+  // Tag prefix, e.g. "v" (SEMREL_TAG_PREFIX).
+  string tag_prefix = 13;
+  // Bump level as string, e.g. "minor" (SEMREL_BUMP).
+  string bump = 14;
+  // Rendered changelog / release notes (SEMREL_CHANGELOG).
+  string changelog = 15;
+  // Monorepo package name (SEMREL_PACKAGE_NAME).
+  string package_name = 16;
+  // Monorepo package path (SEMREL_PACKAGE_PATH).
+  string package_path = 17;
+  // Contributors of this release (SEMREL_CONTRIBUTORS).
+  repeated Contributor contributors = 18;
+  // Pipeline phase: "condition", "analyzer", "generator", "pre-tag" or
+  // "release".
+  string phase = 19;
+}
+
+// ----------------------------------------------------------------------------
+// Metadata plugin (served automatically by every SDK plugin)
+// ----------------------------------------------------------------------------
+
+// PluginCategory lists the plugin roles a binary implements.
+enum PluginCategory {
+  PLUGIN_CATEGORY_UNSPECIFIED = 0;
+  PLUGIN_CATEGORY_PROVIDER = 1;
+  PLUGIN_CATEGORY_CONDITION = 2;
+  PLUGIN_CATEGORY_ANALYZER = 3;
+  PLUGIN_CATEGORY_GENERATOR = 4;
+  PLUGIN_CATEGORY_UPDATER = 5;
+  PLUGIN_CATEGORY_PUBLISHER = 6;
+  PLUGIN_CATEGORY_HOOKS = 7;
+}
+
+service MetadataPlugin {
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+}
+
+message GetInfoRequest {}
+
+message GetInfoResponse {
+  string name = 1;
+  string version = 2;
+  // Derived from the plugin services the binary serves.
+  repeated PluginCategory categories = 3;
+  // Dry-run report schema version (legacy plugin_schema_version).
+  uint32 schema_version = 4;
+  bool supports_dry_run = 5;
 }
 
 // ----------------------------------------------------------------------------
@@ -92,6 +166,7 @@ message CreateReleaseRequest {
 message CreateReleaseResponse {
   string release_url = 1;
   string release_id = 2;
+  ExecutionReport report = 3;
 }
 
 message UploadAssetRequest {
@@ -184,6 +259,7 @@ message VerifyConditionsRequest {
 message VerifyConditionsResponse {
   string error_message = 1;
   string details = 2;
+  ExecutionReport report = 3;
 }
 
 // ----------------------------------------------------------------------------
@@ -209,6 +285,7 @@ message AnalyzeCommitsRequest {
 message AnalyzeCommitsResponse {
   BumpLevel bump = 1;
   string reason = 2;
+  ExecutionReport report = 3;
 }
 
 // ----------------------------------------------------------------------------
@@ -225,6 +302,7 @@ message GenerateNotesRequest {
 
 message GenerateNotesResponse {
   string notes = 1;
+  ExecutionReport report = 2;
 }
 
 // ----------------------------------------------------------------------------
@@ -242,6 +320,7 @@ message UpdateFilesRequest {
 message UpdateFilesResponse {
   repeated string updated_files = 1;
   string error_message = 2;
+  ExecutionReport report = 3;
 }
 
 // ----------------------------------------------------------------------------
@@ -258,7 +337,9 @@ message OnSuccessRequest {
   string release_url = 2;
 }
 
-message OnSuccessResponse {}
+message OnSuccessResponse {
+  ExecutionReport report = 1;
+}
 
 message OnFailRequest {
   ReleaseContext ctx = 1;
@@ -266,3 +347,22 @@ message OnFailRequest {
 }
 
 message OnFailResponse {}
+
+// ----------------------------------------------------------------------------
+// Publisher plugin (publisher-* and packager-* plugins)
+// ----------------------------------------------------------------------------
+
+service PublisherPlugin {
+  rpc Publish(PublishRequest) returns (PublishResponse);
+}
+
+message PublishRequest {
+  ReleaseContext ctx = 1;
+}
+
+message PublishResponse {
+  // Identifiers or URLs of the published artifacts.
+  repeated string published = 1;
+  string error_message = 2;
+  ExecutionReport report = 3;
+}

@@ -24,6 +24,108 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	MetadataPlugin_GetInfo_FullMethodName = "/semantic_release.v1.MetadataPlugin/GetInfo"
+)
+
+// MetadataPluginClient is the client API for MetadataPlugin service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type MetadataPluginClient interface {
+	GetInfo(ctx context.Context, in *GetInfoRequest, opts ...grpc.CallOption) (*GetInfoResponse, error)
+}
+
+type metadataPluginClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewMetadataPluginClient(cc grpc.ClientConnInterface) MetadataPluginClient {
+	return &metadataPluginClient{cc}
+}
+
+func (c *metadataPluginClient) GetInfo(ctx context.Context, in *GetInfoRequest, opts ...grpc.CallOption) (*GetInfoResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetInfoResponse)
+	err := c.cc.Invoke(ctx, MetadataPlugin_GetInfo_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// MetadataPluginServer is the server API for MetadataPlugin service.
+// All implementations must embed UnimplementedMetadataPluginServer
+// for forward compatibility.
+type MetadataPluginServer interface {
+	GetInfo(context.Context, *GetInfoRequest) (*GetInfoResponse, error)
+	mustEmbedUnimplementedMetadataPluginServer()
+}
+
+// UnimplementedMetadataPluginServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedMetadataPluginServer struct{}
+
+func (UnimplementedMetadataPluginServer) GetInfo(context.Context, *GetInfoRequest) (*GetInfoResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetInfo not implemented")
+}
+func (UnimplementedMetadataPluginServer) mustEmbedUnimplementedMetadataPluginServer() {}
+func (UnimplementedMetadataPluginServer) testEmbeddedByValue()                        {}
+
+// UnsafeMetadataPluginServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to MetadataPluginServer will
+// result in compilation errors.
+type UnsafeMetadataPluginServer interface {
+	mustEmbedUnimplementedMetadataPluginServer()
+}
+
+func RegisterMetadataPluginServer(s grpc.ServiceRegistrar, srv MetadataPluginServer) {
+	// If the following call panics, it indicates UnimplementedMetadataPluginServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&MetadataPlugin_ServiceDesc, srv)
+}
+
+func _MetadataPlugin_GetInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetInfoRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataPluginServer).GetInfo(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataPlugin_GetInfo_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataPluginServer).GetInfo(ctx, req.(*GetInfoRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// MetadataPlugin_ServiceDesc is the grpc.ServiceDesc for MetadataPlugin service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var MetadataPlugin_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "semantic_release.v1.MetadataPlugin",
+	HandlerType: (*MetadataPluginServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "GetInfo",
+			Handler:    _MetadataPlugin_GetInfo_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "v1/semantic_release.proto",
+}
+
+const (
 	ProviderPlugin_GetLastRelease_FullMethodName    = "/semantic_release.v1.ProviderPlugin/GetLastRelease"
 	ProviderPlugin_GetCommitsSince_FullMethodName   = "/semantic_release.v1.ProviderPlugin/GetCommitsSince"
 	ProviderPlugin_CreateRelease_FullMethodName     = "/semantic_release.v1.ProviderPlugin/CreateRelease"
@@ -870,6 +972,108 @@ var HooksPlugin_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "OnFail",
 			Handler:    _HooksPlugin_OnFail_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "v1/semantic_release.proto",
+}
+
+const (
+	PublisherPlugin_Publish_FullMethodName = "/semantic_release.v1.PublisherPlugin/Publish"
+)
+
+// PublisherPluginClient is the client API for PublisherPlugin service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type PublisherPluginClient interface {
+	Publish(ctx context.Context, in *PublishRequest, opts ...grpc.CallOption) (*PublishResponse, error)
+}
+
+type publisherPluginClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewPublisherPluginClient(cc grpc.ClientConnInterface) PublisherPluginClient {
+	return &publisherPluginClient{cc}
+}
+
+func (c *publisherPluginClient) Publish(ctx context.Context, in *PublishRequest, opts ...grpc.CallOption) (*PublishResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublishResponse)
+	err := c.cc.Invoke(ctx, PublisherPlugin_Publish_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PublisherPluginServer is the server API for PublisherPlugin service.
+// All implementations must embed UnimplementedPublisherPluginServer
+// for forward compatibility.
+type PublisherPluginServer interface {
+	Publish(context.Context, *PublishRequest) (*PublishResponse, error)
+	mustEmbedUnimplementedPublisherPluginServer()
+}
+
+// UnimplementedPublisherPluginServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedPublisherPluginServer struct{}
+
+func (UnimplementedPublisherPluginServer) Publish(context.Context, *PublishRequest) (*PublishResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Publish not implemented")
+}
+func (UnimplementedPublisherPluginServer) mustEmbedUnimplementedPublisherPluginServer() {}
+func (UnimplementedPublisherPluginServer) testEmbeddedByValue()                         {}
+
+// UnsafePublisherPluginServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to PublisherPluginServer will
+// result in compilation errors.
+type UnsafePublisherPluginServer interface {
+	mustEmbedUnimplementedPublisherPluginServer()
+}
+
+func RegisterPublisherPluginServer(s grpc.ServiceRegistrar, srv PublisherPluginServer) {
+	// If the following call panics, it indicates UnimplementedPublisherPluginServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&PublisherPlugin_ServiceDesc, srv)
+}
+
+func _PublisherPlugin_Publish_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublishRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PublisherPluginServer).Publish(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PublisherPlugin_Publish_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PublisherPluginServer).Publish(ctx, req.(*PublishRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// PublisherPlugin_ServiceDesc is the grpc.ServiceDesc for PublisherPlugin service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var PublisherPlugin_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "semantic_release.v1.PublisherPlugin",
+	HandlerType: (*PublisherPluginServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Publish",
+			Handler:    _PublisherPlugin_Publish_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

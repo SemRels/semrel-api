@@ -9,13 +9,15 @@
 
 Shared proto and gRPC API definitions for [semrel](https://github.com/SemRels/semrel) plugins.
 
-> **Note**: The current semrel plugin architecture communicates via **environment variables and subprocess execution** — not gRPC. This repository contains the proto definitions for reference and potential future use.
+> **Note**: semrel plugins historically communicate via **environment variables and subprocess execution**. With [ADR-001](#dual-protocol-plugins-adr-001) plugins built with the `sdk` package speak both that legacy protocol and gRPC ([hashicorp/go-plugin](https://github.com/hashicorp/go-plugin)) from the same binary, so old and new cores and plugins can be mixed freely.
 
 ## Contents
 
 - `api/proto/v1/` — Protobuf service definitions for all semrel plugin types
 - `api/gen/v1/` — Generated Go stubs (protobuf messages and gRPC service interfaces)
-- `plugin/` — [hashicorp/go-plugin](https://github.com/hashicorp/go-plugin) wiring (legacy)
+- `plugin/` — [hashicorp/go-plugin](https://github.com/hashicorp/go-plugin) wiring (`HandshakeConfig`, `PluginMap`, handshake parsing for hosts)
+- `sdk/` — dual-mode plugin SDK (`Serve`, env ↔ `ReleaseContext` mapping)
+- `sdk/sdktest/` — helpers to test a compiled plugin binary in legacy and gRPC mode
 - `pullrequest/` — stdlib-only contract for release-PR mode (create/update/close the rolling release pull/merge request)
 
 ## Plugin types
@@ -28,6 +30,8 @@ Shared proto and gRPC API definitions for [semrel](https://github.com/SemRels/se
 | `generator` | `ChangelogGeneratorPlugin` | Render changelog / release notes |
 | `updater` | `FilesUpdaterPlugin` | Write new version into project files |
 | `hooks` | `HooksPlugin` | Lifecycle callbacks (success / failure) |
+| `publisher` | `PublisherPlugin` | Publish packages / artifacts (publisher-\*, packager-\*) |
+| `metadata` | `MetadataPlugin` | `GetInfo`: name, version, categories, dry-run support (served by every SDK plugin) |
 
 ## Current plugin contract
 
@@ -68,6 +72,85 @@ Use the helpers in `github.com/SemRels/semrel-api/pullrequest`
 (`RequestFromEnv`, `FormatResult`, `ParseResult`) instead of re-implementing
 the contract.
 
+## Dual-protocol plugins (ADR-001)
+
+### Compatibility matrix
+
+| Core | Plugin | Result |
+|------|--------|--------|
+| old (env protocol) | old (env) | unchanged |
+| new | old (env) | new core detects "no handshake" and treats the run as legacy (same env, same stdout/exit-code semantics) |
+| old | new (dual-mode SDK) | plugin sees no magic cookie and runs its unchanged legacy env code path |
+| new | new | gRPC |
+
+### Writing a plugin with the SDK
+
+Keep the existing env-based logic as `Legacy` and add gRPC servers that reuse
+it via `sdk.EnvFromContext`:
+
+```go
+import (
+	semrelv1 "github.com/SemRels/semrel-api/api/gen/v1"
+	"github.com/SemRels/semrel-api/sdk"
+)
+
+func main() {
+	sdk.Serve(sdk.Plugin{
+		Name:           "generator-changelog-md",
+		Version:        version,
+		SupportsDryRun: true,
+		Generator:      &generator{}, // semrelv1.ChangelogGeneratorPluginServer
+		Legacy:         func() int { return run(os.Getenv, os.Stdout, os.Stderr) },
+	})
+}
+
+func (generator) GenerateNotes(_ context.Context, req *semrelv1.GenerateNotesRequest) (*semrelv1.GenerateNotesResponse, error) {
+	env := sdk.EnvFromContext(req.GetCtx()) // SEMREL_* plus SEMREL_PLUGIN_<KEY> from ctx.config
+	var out bytes.Buffer
+	if code := run(func(k string) string { return env[k] }, &out, os.Stderr); code != 0 {
+		return nil, fmt.Errorf("exit code %d", code)
+	}
+	return &semrelv1.GenerateNotesResponse{Notes: out.String()}, nil
+}
+```
+
+- `sdk.Serve(p)` serves gRPC when `SEMREL_PLUGIN=semrel-v1` is set, otherwise
+  it exits with `p.Legacy()`. In gRPC mode the go-plugin handshake is the only
+  line written to stdout; later stdout/stderr writes are streamed to the host.
+- `MetadataPlugin.GetInfo` is served automatically; its categories are derived
+  from the non-nil servers (`SchemaVersion` defaults to 1).
+- `sdk.ContextFromEnv(os.Getenv)` / `sdk.EnvFromContext(rc)` map between the
+  legacy env and `ReleaseContext` (`sdk.ConfigFromEnviron(os.Environ())` for
+  `SEMREL_PLUGIN_*` args). Put former stdout output into
+  `ExecutionReport.output` and an optional dry-run summary JSON object into
+  `ExecutionReport.summary_json`.
+
+### Testing both modes
+
+```go
+func TestPlugin(t *testing.T) {
+	bin := sdktest.Build(t, ".")
+	res := sdktest.RunLegacy(t, bin, map[string]string{"SEMREL_VERSION": "1.2.0"})
+	// res.Stdout, res.Stderr, res.ExitCode
+
+	p := sdktest.StartGRPC(t, bin, nil) // cookie set, handshake sniffed, reattached
+	info, err := p.Metadata().GetInfo(ctx, &semrelv1.GetInfoRequest{})
+	notes, err := p.Generator().GenerateNotes(ctx, &semrelv1.GenerateNotesRequest{Ctx: rc})
+}
+```
+
+### Host side (core)
+
+The host starts the plugin once with the legacy env plus
+`plugin.HandshakeEnv()` (`SEMREL_PLUGIN=semrel-v1`,
+`PLUGIN_PROTOCOL_VERSIONS=1`) and reads the first stdout line.
+`plugin.ParseHandshakeLine(line)` returns a `*goplugin.ReattachConfig`
+(Protocol grpc, ProtocolVersion, Addr) for a go-plugin gRPC handshake; set
+`Pid = cmd.Process.Pid` and attach with
+`goplugin.NewClient(plugin.NewReattachClientConfig(rc, stdout, stderr))`.
+Otherwise the line is legacy plugin output. Reap the process concurrently
+(`go cmd.Wait()`): `client.Kill()` waits until the pid is gone.
+
 See the [plugin development guide](https://semrel.io/guide/plugin-development) for a full walkthrough.
 
 ## Module
@@ -81,7 +164,12 @@ github.com/SemRels/semrel-api
 ```bash
 buf generate
 go mod tidy
+buf lint
+buf breaking --against '.git#branch=origin/main'
 ```
+
+Contract changes must be additive (new field numbers only); CI runs
+`buf lint` and `buf breaking` against `main`.
 
 ## License
 

@@ -19,7 +19,7 @@ Shared proto and gRPC API definitions for [semrel](https://github.com/SemRels/se
 - `sdk/` — Go plugin SDK (`Serve`, `Getenv`, `ReleaseContext` → env mapping)
 - `sdk/sdktest/` — helpers to test a compiled plugin binary
 - `examples/python/` — a minimal plugin in Python (language-independence demo)
-- `pullrequest/` — stdlib-only types for release-PR mode (`Request`, `Result`); its env/stdout helpers (`RequestFromEnv`, `FormatResult`, `ParseResult`) belong to the removed env protocol and are kept only for compatibility
+- `pullrequest/` — plain-Go release-PR model (`Request`, `Result`, `Action`) and conversions from/to the `UpsertPullRequest`/`ClosePullRequest` messages
 
 ## Plugin types
 
@@ -53,7 +53,9 @@ calls the RPC of the current phase with the full `ReleaseContext`.
 - **Release-PR mode** uses `ProviderPlugin.UpsertPullRequest` and
   `ProviderPlugin.ClosePullRequest`; servers embedding
   `UnimplementedProviderPluginServer` return `codes.Unimplemented`, which the
-  core reports as "release-PR mode not supported".
+  core reports as "release-PR mode not supported". Providers can use
+  `pullrequest.RequestFromUpsert`/`RequestFromClose` (convert + validate) and
+  `pullrequest.UpsertResponse`/`CloseResponse` to build the replies.
 
 ### Writing a plugin with the SDK
 

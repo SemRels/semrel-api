@@ -8,13 +8,17 @@ package sdk
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
 	semrelv1 "github.com/SemRels/semrel-api/api/gen/v1"
 )
 
-// Legacy environment variable names set by the semrel core for every plugin.
+// Environment-style names of the release-context data in ReleaseContext.
+// semrel no longer sets them in the plugin process environment; EnvFromContext
+// and Getenv derive them from the ReleaseContext so env-style plugin logic
+// keeps working.
 const (
 	EnvCurrentVersion = "SEMREL_CURRENT_VERSION"
 	EnvVersion        = "SEMREL_VERSION"
@@ -31,103 +35,39 @@ const (
 	EnvCommitHashes   = "SEMREL_COMMIT_HASHES"
 	EnvContributors   = "SEMREL_CONTRIBUTORS"
 	EnvRepositoryURL  = "SEMREL_REPOSITORY_URL"
-	// EnvPhase carries ReleaseContext.phase. Legacy cores do not set it.
-	EnvPhase = "SEMREL_PHASE"
-	// EnvPluginConfigPrefix prefixes plugin args: SEMREL_PLUGIN_<KEY>.
+	EnvPhase          = "SEMREL_PHASE"
+	// EnvPluginConfigPrefix prefixes plugin settings: SEMREL_PLUGIN_<KEY>.
 	EnvPluginConfigPrefix = "SEMREL_PLUGIN_"
 )
 
-// legacyContributor is the JSON shape of a SEMREL_CONTRIBUTORS entry.
-type legacyContributor struct {
+// releaseContextKeys are the keys Getenv answers only from the ReleaseContext.
+var releaseContextKeys = map[string]bool{
+	EnvCurrentVersion: true, EnvVersion: true, EnvTagName: true, EnvNextVersion: true,
+	EnvBump: true, EnvTagPrefix: true, EnvChangelog: true, EnvBranch: true,
+	EnvDryRun: true, EnvPackageName: true, EnvPackagePath: true, EnvCommits: true,
+	EnvCommitHashes: true, EnvContributors: true, EnvRepositoryURL: true, EnvPhase: true,
+}
+
+// envContributor is the JSON shape of a SEMREL_CONTRIBUTORS entry.
+type envContributor struct {
 	Name              string `json:"name"`
 	Email             string `json:"email"`
 	Commits           int    `json:"commits"`
 	FirstContribution bool   `json:"firstContribution"`
 }
 
-// PluginEnvKey converts a plugin arg key to its environment form the same way
-// the semrel core does: upper case, with "-", "." and " " replaced by "_".
+// PluginEnvKey converts a plugin setting key to its environment form:
+// upper case, with "-", "." and " " replaced by "_".
 func PluginEnvKey(key string) string {
 	return strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(strings.ToUpper(key))
 }
 
-// ContextFromEnv builds a ReleaseContext from the legacy SEMREL_* environment
-// (pass os.Getenv). last_version and next_version are parsed best effort.
-// Config stays empty because getenv cannot enumerate SEMREL_PLUGIN_*
-// variables; use ConfigFromEnviron(os.Environ()) for that.
-func ContextFromEnv(getenv func(string) string) *semrelv1.ReleaseContext {
-	tagPrefix := getenv(EnvTagPrefix)
-	version := getenv(EnvVersion)
-	if version == "" {
-		version = getenv(EnvNextVersion)
-	}
-	dryRun, _ := strconv.ParseBool(getenv(EnvDryRun))
-	rc := &semrelv1.ReleaseContext{
-		RepoUrl:        getenv(EnvRepositoryURL),
-		Branch:         getenv(EnvBranch),
-		DryRun:         dryRun,
-		CurrentVersion: getenv(EnvCurrentVersion),
-		Version:        version,
-		TagName:        getenv(EnvTagName),
-		TagPrefix:      tagPrefix,
-		Bump:           getenv(EnvBump),
-		Changelog:      getenv(EnvChangelog),
-		PackageName:    getenv(EnvPackageName),
-		PackagePath:    getenv(EnvPackagePath),
-		Phase:          getenv(EnvPhase),
-	}
-	rc.LastVersion = ParseVersion(rc.CurrentVersion, tagPrefix)
-	rc.NextVersion = ParseVersion(version, tagPrefix)
-
-	var messages, hashes []string
-	_ = json.Unmarshal([]byte(getenv(EnvCommits)), &messages)
-	_ = json.Unmarshal([]byte(getenv(EnvCommitHashes)), &hashes)
-	for i := 0; i < max(len(messages), len(hashes)); i++ {
-		c := &semrelv1.Commit{}
-		if i < len(messages) {
-			c.RawMessage = messages[i]
-		}
-		if i < len(hashes) {
-			c.Sha = hashes[i]
-		}
-		rc.Commits = append(rc.Commits, c)
-	}
-
-	var contributors []legacyContributor
-	_ = json.Unmarshal([]byte(getenv(EnvContributors)), &contributors)
-	for _, c := range contributors {
-		rc.Contributors = append(rc.Contributors, &semrelv1.Contributor{
-			Name:              c.Name,
-			Email:             c.Email,
-			Commits:           int32(c.Commits), //nolint:gosec // commit counts fit in int32
-			FirstContribution: c.FirstContribution,
-		})
-	}
-	return rc
-}
-
-// ConfigFromEnviron extracts plugin args from an environment list such as
-// os.Environ(): every SEMREL_PLUGIN_<KEY>=value becomes config[<KEY>]. Keys
-// keep their environment form because the original spelling is not
-// recoverable.
-func ConfigFromEnviron(environ []string) map[string]string {
-	cfg := map[string]string{}
-	for _, kv := range environ {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || !strings.HasPrefix(k, EnvPluginConfigPrefix) || len(k) == len(EnvPluginConfigPrefix) {
-			continue
-		}
-		cfg[strings.TrimPrefix(k, EnvPluginConfigPrefix)] = v
-	}
-	return cfg
-}
-
-// EnvFromContext maps a ReleaseContext to the legacy environment variables a
-// legacy core would have set, so gRPC servers can reuse env-based plugin
-// logic. Like the core, it always sets the base variables (empty when
-// unknown) and only sets package, commit, contributor, repository URL and
-// phase variables when present. Each non-empty config entry is added as
-// SEMREL_PLUGIN_<PluginEnvKey(key)>.
+// EnvFromContext maps a ReleaseContext to environment-style variables
+// (SEMREL_VERSION, SEMREL_CHANGELOG, ...). It always sets the base variables
+// (empty when unknown) and only sets package, commit, contributor,
+// repository URL and phase variables when present. Each non-empty config
+// entry is added as SEMREL_PLUGIN_<PluginEnvKey(key)>. Plugins normally use
+// Getenv instead, which also handles the process-environment fallbacks.
 func EnvFromContext(rc *semrelv1.ReleaseContext) map[string]string {
 	if rc == nil {
 		rc = &semrelv1.ReleaseContext{}
@@ -180,9 +120,9 @@ func EnvFromContext(rc *semrelv1.ReleaseContext) map[string]string {
 		}
 	}
 	if contributors := rc.GetContributors(); len(contributors) > 0 {
-		list := make([]legacyContributor, 0, len(contributors))
+		list := make([]envContributor, 0, len(contributors))
 		for _, c := range contributors {
-			list = append(list, legacyContributor{
+			list = append(list, envContributor{
 				Name:              c.GetName(),
 				Email:             c.GetEmail(),
 				Commits:           int(c.GetCommits()),
@@ -198,6 +138,32 @@ func EnvFromContext(rc *semrelv1.ReleaseContext) map[string]string {
 		env[EnvPluginConfigPrefix+PluginEnvKey(k)] = v
 	}
 	return env
+}
+
+// Getenv returns a lookup that lets env-style plugin logic read the release
+// context:
+//   - Keys produced by EnvFromContext for release-context data (SEMREL_*
+//     except SEMREL_PLUGIN_*) come ONLY from rc. They never fall back to the
+//     process env; a key rc does not provide yields "".
+//   - SEMREL_PLUGIN_<KEY>: rc.config first (matched via PluginEnvKey, empty
+//     values count as unset), then os.Getenv. So `args:` in .semrel.yaml win
+//     over SEMREL_PLUGIN_* environment variables such as CI secrets.
+//   - Every other key (GITHUB_TOKEN, NPM_TOKEN, CI vars, ...): os.Getenv.
+//
+// Plugins MUST use Getenv rather than writing their own fallback logic.
+func Getenv(rc *semrelv1.ReleaseContext) func(string) string {
+	env := EnvFromContext(rc)
+	return func(key string) string {
+		if releaseContextKeys[key] {
+			return env[key]
+		}
+		if strings.HasPrefix(key, EnvPluginConfigPrefix) {
+			if v, ok := env[key]; ok {
+				return v
+			}
+		}
+		return os.Getenv(key)
+	}
 }
 
 // ParseVersion parses a version or tag best effort: the tag prefix (if

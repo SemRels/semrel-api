@@ -26,45 +26,22 @@ import (
 
 const testPluginPkg = "github.com/SemRels/semrel-api/sdk/internal/testplugin"
 
-func legacyEnv() map[string]string {
-	rc := &semrelv1.ReleaseContext{
-		CurrentVersion: "v1.1.0",
-		Version:        "1.2.0",
-		TagName:        "v1.2.0",
-		TagPrefix:      "v",
-		Bump:           "minor",
-		Changelog:      "## Features\n",
-		Branch:         "main",
-		Commits:        []*semrelv1.Commit{{Sha: "abc", RawMessage: "feat: a"}, {Sha: "def", RawMessage: "fix: b"}},
-		Config:         map[string]string{"greeting": "hello"},
-	}
-	return sdk.EnvFromContext(rc)
-}
-
 func TestTestPlugin(t *testing.T) {
 	bin := sdktest.Build(t, testPluginPkg)
 	ctx := context.Background()
 
-	t.Run("legacy mode runs the env code path", func(t *testing.T) {
-		res := sdktest.RunLegacy(t, bin, legacyEnv())
-		if res.ExitCode != 0 {
-			t.Fatalf("exit %d, stderr %q", res.ExitCode, res.Stderr)
-		}
-		want := "notes for v1.2.0 (dry_run=false)\ngreeting=hello commits=2\n## Features\n"
-		if res.Stdout != want {
-			t.Fatalf("stdout = %q, want %q", res.Stdout, want)
-		}
-		if !strings.Contains(res.Stderr, "testplugin: running") {
+	t.Run("without cookie", func(t *testing.T) {
+		res := sdktest.RunWithoutCookie(t, bin)
+		if !strings.HasPrefix(res.Stderr, "testplugin is a semrel plugin") {
 			t.Fatalf("stderr = %q", res.Stderr)
 		}
-	})
-
-	t.Run("legacy mode keeps exit codes", func(t *testing.T) {
-		env := legacyEnv()
-		env["SEMREL_PLUGIN_FAIL"] = "boom"
-		res := sdktest.RunLegacy(t, bin, env)
-		if res.ExitCode != 3 || res.Stdout != "" || !strings.Contains(res.Stderr, "boom") {
-			t.Fatalf("got %+v", res)
+		sdktest.RunWithoutCookie(t, bin, "run")
+		if res := sdktest.RunWithoutCookie(t, bin, "--version"); res.Stdout != "testplugin 1.2.3\n" {
+			t.Fatalf("--version stdout = %q", res.Stdout)
+		}
+		res = sdktest.RunWithoutCookie(t, bin, "--info")
+		if !strings.Contains(res.Stdout, `"categories":["PLUGIN_CATEGORY_CONDITION","PLUGIN_CATEGORY_GENERATOR","PLUGIN_CATEGORY_PUBLISHER"]`) {
+			t.Fatalf("--info stdout = %q", res.Stdout)
 		}
 	})
 
@@ -85,20 +62,37 @@ func TestTestPlugin(t *testing.T) {
 		}
 	})
 
-	t.Run("grpc mode matches legacy output", func(t *testing.T) {
-		legacy := sdktest.RunLegacy(t, bin, legacyEnv())
-		p := sdktest.StartGRPC(t, bin, nil)
-		rc := sdk.ContextFromEnv(func(k string) string { return legacyEnv()[k] })
-		rc.Config = map[string]string{"greeting": "hello"}
+	t.Run("grpc release context comes from rc, settings from config then env", func(t *testing.T) {
+		p := sdktest.StartGRPC(t, bin, map[string]string{
+			"SEMREL_PLUGIN_GREETING": "from-env",
+			sdk.EnvTagName:           "v9.9.9", // must be ignored
+			sdk.EnvChangelog:         "env changelog\n",
+		})
+		rc := &semrelv1.ReleaseContext{
+			TagName:   "v1.2.0",
+			Changelog: "## Features\n",
+			DryRun:    true,
+			Commits:   []*semrelv1.Commit{{Sha: "abc", RawMessage: "feat: a"}, {Sha: "def", RawMessage: "fix: b"}},
+		}
 		resp, err := p.Generator().GenerateNotes(ctx, &semrelv1.GenerateNotesRequest{Ctx: rc})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resp.GetNotes() != legacy.Stdout {
-			t.Fatalf("notes = %q, legacy stdout = %q", resp.GetNotes(), legacy.Stdout)
+		want := "notes for v1.2.0 (dry_run=true)\ngreeting=from-env commits=2\n## Features\n"
+		if resp.GetNotes() != want {
+			t.Fatalf("notes = %q, want %q", resp.GetNotes(), want)
 		}
 		if resp.GetReport().GetSummaryJson() != `{"lines":3}` {
 			t.Fatalf("summary = %q", resp.GetReport().GetSummaryJson())
+		}
+
+		rc.Config = map[string]string{"greeting": "from-config"}
+		resp, err = p.Generator().GenerateNotes(ctx, &semrelv1.GenerateNotesRequest{Ctx: rc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(resp.GetNotes(), "greeting=from-config ") {
+			t.Fatalf("notes = %q", resp.GetNotes())
 		}
 	})
 
@@ -215,4 +209,50 @@ func waitFor(t *testing.T, cond func() bool) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// TestExternalPlugin attaches to a plugin written in any language, e.g. the
+// Python example in examples/python:
+//
+//	SEMREL_TEST_PLUGIN_CMD=$PWD/examples/python/plugin.py go test ./sdk/sdktest -run TestExternalPlugin -v
+func TestExternalPlugin(t *testing.T) {
+	bin := os.Getenv("SEMREL_TEST_PLUGIN_CMD")
+	if bin == "" {
+		t.Skip("SEMREL_TEST_PLUGIN_CMD not set")
+	}
+	ctx := context.Background()
+	p := sdktest.StartGRPC(t, bin, nil)
+	t.Logf("handshake: %s", p.Handshake)
+	info, err := p.Metadata().GetInfo(ctx, &semrelv1.GetInfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("GetInfo: %v", info)
+	if slices.Contains(info.GetCategories(), semrelv1.PluginCategory_PLUGIN_CATEGORY_CONDITION) {
+		ok, err := p.Condition().VerifyConditions(ctx, &semrelv1.VerifyConditionsRequest{
+			Ctx: &semrelv1.ReleaseContext{Branch: "main", DryRun: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("VerifyConditions(main): %v", ok)
+		if ok.GetErrorMessage() != "" {
+			t.Fatalf("VerifyConditions(main) failed: %v", ok)
+		}
+		bad, err := p.Condition().VerifyConditions(ctx, &semrelv1.VerifyConditionsRequest{
+			Ctx: &semrelv1.ReleaseContext{Branch: "feature/x", Config: map[string]string{"branch": "main"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("VerifyConditions(feature/x): %v", bad)
+		if bad.GetErrorMessage() == "" {
+			t.Fatal("VerifyConditions(feature/x) should fail")
+		}
+	}
+	p.Close()
+	if raw := p.RawStdout(); raw != "" {
+		t.Fatalf("process stdout after handshake = %q", raw)
+	}
+	t.Logf("stderr: %s", p.Stderr())
 }

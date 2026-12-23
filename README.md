@@ -9,16 +9,17 @@
 
 Shared proto and gRPC API definitions for [semrel](https://github.com/SemRels/semrel) plugins.
 
-> **Note**: semrel plugins historically communicate via **environment variables and subprocess execution**. With [ADR-001](#dual-protocol-plugins-adr-001) plugins built with the `sdk` package speak both that legacy protocol and gRPC ([hashicorp/go-plugin](https://github.com/hashicorp/go-plugin)) from the same binary, so old and new cores and plugins can be mixed freely.
+> **Note**: semrel plugins speak **gRPC only** ([ADR-001](#plugin-protocol-adr-001), [hashicorp/go-plugin](https://github.com/hashicorp/go-plugin)). The former environment-variable/stdout/exit-code protocol has been removed: plugins need a gRPC-capable semrel core and vice versa.
 
 ## Contents
 
 - `api/proto/v1/` — Protobuf service definitions for all semrel plugin types
 - `api/gen/v1/` — Generated Go stubs (protobuf messages and gRPC service interfaces)
 - `plugin/` — [hashicorp/go-plugin](https://github.com/hashicorp/go-plugin) wiring (`HandshakeConfig`, `PluginMap`, handshake parsing for hosts)
-- `sdk/` — dual-mode plugin SDK (`Serve`, env ↔ `ReleaseContext` mapping)
-- `sdk/sdktest/` — helpers to test a compiled plugin binary in legacy and gRPC mode
-- `pullrequest/` — stdlib-only contract for release-PR mode (create/update/close the rolling release pull/merge request)
+- `sdk/` — Go plugin SDK (`Serve`, `Getenv`, `ReleaseContext` → env mapping)
+- `sdk/sdktest/` — helpers to test a compiled plugin binary
+- `examples/python/` — a minimal plugin in Python (language-independence demo)
+- `pullrequest/` — stdlib-only types for release-PR mode (`Request`, `Result`); its env/stdout helpers (`RequestFromEnv`, `FormatResult`, `ParseResult`) belong to the removed env protocol and are kept only for compatibility
 
 ## Plugin types
 
@@ -33,60 +34,28 @@ Shared proto and gRPC API definitions for [semrel](https://github.com/SemRels/se
 | `publisher` | `PublisherPlugin` | Publish packages / artifacts (publisher-\*, packager-\*) |
 | `metadata` | `MetadataPlugin` | `GetInfo`: name, version, categories, dry-run support (served by every SDK plugin) |
 
-## Current plugin contract
+## Plugin protocol (ADR-001)
 
-semrel plugins today are standalone executables launched as subprocesses. They communicate via:
+gRPC only; plugins need a gRPC-capable core and vice versa. The core starts
+the plugin executable with the magic cookie `SEMREL_PLUGIN=semrel-v1`, reads
+the go-plugin handshake from the first stdout line, attaches over gRPC and
+calls the RPC of the current phase with the full `ReleaseContext`.
 
-- **Environment variables** → plugin: `SEMREL_*` (release context) and `SEMREL_PLUGIN_*` (config from `args:`)
-- **stdout**: JSON result (analyzers only)
-- **stderr**: logs and `plugin_schema_version=N` announcement
-- **Exit code**: 0 = success, non-zero = abort release
-
-### Pull-request operations (release-PR mode)
-
-In release-PR mode semrel asks the **provider** plugin to maintain one rolling
-release pull/merge request. Core sets `SEMREL_OPERATION` and passes the request
-as environment variables; the provider prints one result line on stdout.
-
-| Variable | Meaning |
-|---|---|
-| `SEMREL_OPERATION` | `upsert-pull-request` or `close-pull-request` (unset = normal release) |
-| `SEMREL_PR_HEAD` / `SEMREL_PR_BASE` | release branch (e.g. `semrel/release-main`) / target branch (e.g. `main`) |
-| `SEMREL_PR_TITLE` / `SEMREL_PR_BODY` | title (e.g. `chore(release): v1.4.0`) / Markdown body with changelog and `<!-- semrel:release-pr {...} -->` marker |
-| `SEMREL_PR_LABELS` | JSON array of labels |
-| `SEMREL_PR_DRAFT` | `true` to open the request as draft (creation only) |
-| `SEMREL_PR_VERSION` | proposed version tag |
-| `SEMREL_PR_COMMENT` | optional comment posted before closing |
-
-Result line: `semrel_pull_request={"action":"created|updated|unchanged|closed|none","number":42,"url":"…","state":"open"}`.
-
-Providers written before this contract are detected automatically: core strips
-`SEMREL_TAG_NAME`, `SEMREL_VERSION` and `SEMREL_NEXT_VERSION` from pull-request
-operations, so an old provider fails validation without calling the forge and
-prints no result line; core then reports that the provider does not support
-release-PR mode. The gRPC equivalents are `ProviderPlugin.UpsertPullRequest`
-and `ProviderPlugin.ClosePullRequest`; servers embedding
-`UnimplementedProviderPluginServer` return `codes.Unimplemented`.
-
-Use the helpers in `github.com/SemRels/semrel-api/pullrequest`
-(`RequestFromEnv`, `FormatResult`, `ParseResult`) instead of re-implementing
-the contract.
-
-## Dual-protocol plugins (ADR-001)
-
-### Compatibility matrix
-
-| Core | Plugin | Result |
-|------|--------|--------|
-| old (env protocol) | old (env) | unchanged |
-| new | old (env) | new core detects "no handshake" and treats the run as legacy (same env, same stdout/exit-code semantics) |
-| old | new (dual-mode SDK) | plugin sees no magic cookie and runs its unchanged legacy env code path |
-| new | new | gRPC |
+- **Release context** (version, tag, changelog, commits, dry-run, …) travels
+  only in `ReleaseContext`, never in the process environment.
+- **Plugin settings** from `args:` in `.semrel.yaml` arrive as
+  `ReleaseContext.config`. A setting may also be provided as the process
+  environment variable `SEMREL_PLUGIN_<KEY>` (e.g. a CI secret
+  `SEMREL_PLUGIN_WEBHOOK_URL`); `args:` wins.
+- **Results**: human-readable output goes into `ExecutionReport.output`, an
+  optional dry-run summary JSON object into `ExecutionReport.summary_json`;
+  failures are `error_message` fields or gRPC errors.
+- **Release-PR mode** uses `ProviderPlugin.UpsertPullRequest` and
+  `ProviderPlugin.ClosePullRequest`; servers embedding
+  `UnimplementedProviderPluginServer` return `codes.Unimplemented`, which the
+  core reports as "release-PR mode not supported".
 
 ### Writing a plugin with the SDK
-
-Keep the existing env-based logic as `Legacy` and add gRPC servers that reuse
-it via `sdk.EnvFromContext`:
 
 ```go
 import (
@@ -100,38 +69,47 @@ func main() {
 		Version:        version,
 		SupportsDryRun: true,
 		Generator:      &generator{}, // semrelv1.ChangelogGeneratorPluginServer
-		Legacy:         func() int { return run(os.Getenv, os.Stdout, os.Stderr) },
 	})
 }
 
 func (generator) GenerateNotes(_ context.Context, req *semrelv1.GenerateNotesRequest) (*semrelv1.GenerateNotesResponse, error) {
-	env := sdk.EnvFromContext(req.GetCtx()) // SEMREL_* plus SEMREL_PLUGIN_<KEY> from ctx.config
 	var out bytes.Buffer
-	if code := run(func(k string) string { return env[k] }, &out, os.Stderr); code != 0 {
+	if code := run(sdk.Getenv(req.GetCtx()), &out, os.Stderr); code != 0 {
 		return nil, fmt.Errorf("exit code %d", code)
 	}
-	return &semrelv1.GenerateNotesResponse{Notes: out.String()}, nil
+	return &semrelv1.GenerateNotesResponse{
+		Notes:  out.String(),
+		Report: &semrelv1.ExecutionReport{Output: out.String()},
+	}, nil
 }
 ```
 
-- `sdk.Serve(p)` serves gRPC when `SEMREL_PLUGIN=semrel-v1` is set, otherwise
-  it exits with `p.Legacy()`. In gRPC mode the go-plugin handshake is the only
-  line written to stdout; later stdout/stderr writes are streamed to the host.
+- `sdk.Serve(p)` serves gRPC when `SEMREL_PLUGIN=semrel-v1` is set. The
+  go-plugin handshake is the only line written to stdout; later
+  stdout/stderr writes are streamed to the host. Without the cookie:
+  - `--version` (or `version`): prints `<name> <version>`, exit 0;
+  - `--info`: prints `GetInfo` as JSON (proto field names), exit 0;
+  - anything else: prints `<name> is a semrel plugin and speaks the gRPC
+    plugin protocol (ADR-001). Run it through semrel, e.g. 'semrel plugin
+    call <path>'.` to stderr, exit 2.
 - `MetadataPlugin.GetInfo` is served automatically; its categories are derived
   from the non-nil servers (`SchemaVersion` defaults to 1).
-- `sdk.ContextFromEnv(os.Getenv)` / `sdk.EnvFromContext(rc)` map between the
-  legacy env and `ReleaseContext` (`sdk.ConfigFromEnviron(os.Environ())` for
-  `SEMREL_PLUGIN_*` args). Put former stdout output into
-  `ExecutionReport.output` and an optional dry-run summary JSON object into
-  `ExecutionReport.summary_json`.
+- `sdk.Getenv(rc)` returns a `func(string) string` for env-style plugin logic.
+  Plugins MUST use it instead of their own fallback logic:
 
-### Testing both modes
+  | Key | Source |
+  |---|---|
+  | release-context keys (`SEMREL_VERSION`, `SEMREL_TAG_NAME`, `SEMREL_DRY_RUN`, … — every `SEMREL_*` key produced by `sdk.EnvFromContext` except `SEMREL_PLUGIN_*`) | only `rc`; never the process env (`""` if unset in `rc`) |
+  | `SEMREL_PLUGIN_<KEY>` | `rc.config` (key normalized with `sdk.PluginEnvKey`; empty values count as unset), then `os.Getenv` |
+  | everything else (`GITHUB_TOKEN`, `NPM_TOKEN`, CI variables, …) | `os.Getenv` |
+
+### Testing a plugin binary
 
 ```go
 func TestPlugin(t *testing.T) {
 	bin := sdktest.Build(t, ".")
-	res := sdktest.RunLegacy(t, bin, map[string]string{"SEMREL_VERSION": "1.2.0"})
-	// res.Stdout, res.Stderr, res.ExitCode
+	sdktest.RunWithoutCookie(t, bin)              // asserts the hint on stderr and exit code 2
+	sdktest.RunWithoutCookie(t, bin, "--version") // asserts "<name> <version>", exit 0
 
 	p := sdktest.StartGRPC(t, bin, nil) // cookie set, handshake sniffed, reattached
 	info, err := p.Metadata().GetInfo(ctx, &semrelv1.GetInfoRequest{})
@@ -141,15 +119,55 @@ func TestPlugin(t *testing.T) {
 
 ### Host side (core)
 
-The host starts the plugin once with the legacy env plus
-`plugin.HandshakeEnv()` (`SEMREL_PLUGIN=semrel-v1`,
-`PLUGIN_PROTOCOL_VERSIONS=1`) and reads the first stdout line.
-`plugin.ParseHandshakeLine(line)` returns a `*goplugin.ReattachConfig`
-(Protocol grpc, ProtocolVersion, Addr) for a go-plugin gRPC handshake; set
-`Pid = cmd.Process.Pid` and attach with
+The host starts the plugin with `os.Environ()` plus `plugin.HandshakeEnv()`
+(`SEMREL_PLUGIN=semrel-v1`, `PLUGIN_PROTOCOL_VERSIONS=1`) and reads the first
+stdout line. `plugin.ParseHandshakeLine(line)` returns a
+`*goplugin.ReattachConfig` (Protocol grpc, ProtocolVersion, Addr) for a
+go-plugin gRPC handshake; set `Pid = cmd.Process.Pid` and attach with
 `goplugin.NewClient(plugin.NewReattachClientConfig(rc, stdout, stderr))`.
-Otherwise the line is legacy plugin output. Reap the process concurrently
-(`go cmd.Wait()`): `client.Kill()` waits until the pid is gone.
+Any other line means the binary does not speak the semrel gRPC plugin
+protocol. Reap the process concurrently (`go cmd.Wait()`): `client.Kill()`
+waits until the pid is gone.
+
+### Plugins in other languages
+
+A plugin can be written in any language with gRPC support. To be started by
+the semrel core it must:
+
+1. **Check the magic cookie**: serve gRPC only if `SEMREL_PLUGIN=semrel-v1`.
+   Otherwise print a hint to stderr and exit non-zero (the SDK uses exit 2;
+   `--version` should still work). `PLUGIN_PROTOCOL_VERSIONS` lists the app
+   protocol versions the host accepts (currently `1`).
+2. **Listen** on `127.0.0.1:<port>` (TCP) or a unix socket and write exactly
+   one handshake line to stdout, then flush:
+
+   ```
+   1|1|tcp|127.0.0.1:PORT|grpc
+   ```
+
+   Fields: go-plugin core protocol `1`, semrel app protocol `1`, network
+   `tcp` or `unix`, address, protocol `grpc`.
+3. **Serve the semrel services** of its category from
+   `api/proto/v1/semantic_release.proto` (package `semantic_release.v1`), plus
+   `MetadataPlugin.GetInfo` so `semrel doctor` and `--info` style tooling can
+   identify it.
+4. **Serve `grpc.health.v1.Health`** with service name `plugin` reporting
+   `SERVING`. go-plugin's reattach path does not call it, but
+   `Client.Ping` (health checks) does.
+5. **Serve `plugin.GRPCController/Shutdown`** (request and response are
+   `google.protobuf.Empty`, i.e. zero bytes on the wire) and exit after it was
+   called. Without it the host's `Kill()` waits 2 s, logs `plugin failed to
+   exit gracefully` and sends SIGKILL.
+6. **Stdio**: write nothing else to stdout after the handshake (logs go to
+   stderr, which the host forwards). `plugin.GRPCStdio` and
+   `plugin.GRPCBroker` are optional: go-plugin tolerates `Unimplemented` for
+   stdio streaming and ignores broker errors.
+7. Ignore SIGINT; the host controls the plugin lifetime.
+
+Verified with the [Python example](examples/python/) against go-plugin
+v1.8.0: reattach and the semrel RPCs need no go-plugin internal service at
+all; health is only used by `Ping`, and `GRPCController/Shutdown` is needed
+for a graceful exit. Nothing beyond health and controller is required.
 
 See the [plugin development guide](https://semrel.io/guide/plugin-development) for a full walkthrough.
 

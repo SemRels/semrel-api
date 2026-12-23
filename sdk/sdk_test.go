@@ -9,72 +9,11 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	semrelv1 "github.com/SemRels/semrel-api/api/gen/v1"
-	"google.golang.org/protobuf/proto"
 )
-
-// coreEnv is what the semrel core's releaseContextEnv produces.
-var coreEnv = map[string]string{
-	EnvCurrentVersion: "pkg-v1.1.0",
-	EnvVersion:        "1.2.0-rc.1+build.5",
-	EnvTagName:        "pkg-v1.2.0-rc.1+build.5",
-	EnvNextVersion:    "1.2.0-rc.1+build.5",
-	EnvBump:           "minor",
-	EnvTagPrefix:      "pkg-v",
-	EnvChangelog:      "## Features\n- a\n",
-	EnvBranch:         "main",
-	EnvDryRun:         "true",
-	EnvPackageName:    "pkg",
-	EnvPackagePath:    "packages/pkg",
-	EnvCommits:        `["feat: a","fix: b"]`,
-	EnvCommitHashes:   `["abc","def"]`,
-	EnvContributors:   `[{"name":"Ann","email":"ann@example.com","commits":2,"firstContribution":true}]`,
-}
-
-func TestContextFromEnv(t *testing.T) {
-	rc := ContextFromEnv(func(k string) string { return coreEnv[k] })
-	want := &semrelv1.ReleaseContext{
-		Branch:         "main",
-		DryRun:         true,
-		CurrentVersion: "pkg-v1.1.0",
-		Version:        "1.2.0-rc.1+build.5",
-		TagName:        "pkg-v1.2.0-rc.1+build.5",
-		TagPrefix:      "pkg-v",
-		Bump:           "minor",
-		Changelog:      "## Features\n- a\n",
-		PackageName:    "pkg",
-		PackagePath:    "packages/pkg",
-		LastVersion:    &semrelv1.SemanticVersion{Major: 1, Minor: 1},
-		NextVersion:    &semrelv1.SemanticVersion{Major: 1, Minor: 2, PreRelease: "rc.1", BuildMetadata: "build.5"},
-		Commits: []*semrelv1.Commit{
-			{Sha: "abc", RawMessage: "feat: a"},
-			{Sha: "def", RawMessage: "fix: b"},
-		},
-		Contributors: []*semrelv1.Contributor{
-			{Name: "Ann", Email: "ann@example.com", Commits: 2, FirstContribution: true},
-		},
-	}
-	if !proto.Equal(rc, want) {
-		t.Fatalf("ContextFromEnv =\n%v\nwant\n%v", rc, want)
-	}
-}
-
-func TestContextFromEnvEmpty(t *testing.T) {
-	rc := ContextFromEnv(func(string) string { return "" })
-	if !proto.Equal(rc, &semrelv1.ReleaseContext{}) {
-		t.Fatalf("got %v", rc)
-	}
-}
-
-func TestEnvRoundTrip(t *testing.T) {
-	rc := ContextFromEnv(func(k string) string { return coreEnv[k] })
-	got := EnvFromContext(rc)
-	if !maps.Equal(got, coreEnv) {
-		t.Fatalf("EnvFromContext(ContextFromEnv(env)) =\n%v\nwant\n%v", got, coreEnv)
-	}
-}
 
 func TestEnvFromContext(t *testing.T) {
 	got := EnvFromContext(&semrelv1.ReleaseContext{
@@ -110,10 +49,60 @@ func TestEnvFromContext(t *testing.T) {
 	}
 }
 
-func TestConfigFromEnviron(t *testing.T) {
-	got := ConfigFromEnviron([]string{"SEMREL_PLUGIN_TOKEN=a=b", "SEMREL_PLUGIN=semrel-v1", "SEMREL_PLUGIN_=x", "HOME=/h", "SEMREL_VERSION=1.0.0"})
-	if !maps.Equal(got, map[string]string{"TOKEN": "a=b"}) {
-		t.Fatalf("got %v", got)
+func TestGetenvPrecedence(t *testing.T) {
+	t.Setenv(EnvVersion, "9.9.9")                     // release context: never from the process env
+	t.Setenv(EnvDryRun, "true")                       // core's dry-run guard env must not leak through
+	t.Setenv(EnvChangelog, "env changelog")           // rc has none: still ""
+	t.Setenv("SEMREL_PLUGIN_WEBHOOK_URL", "from-env") // overridden by config
+	t.Setenv("SEMREL_PLUGIN_TOKEN", "secret")         // no config entry: env fallback
+	t.Setenv("SEMREL_PLUGIN_EMPTY", "env-empty")      // empty config value counts as unset
+	t.Setenv("GITHUB_TOKEN", "gh")                    // other keys: process env
+
+	getenv := Getenv(&semrelv1.ReleaseContext{
+		Version: "1.2.0",
+		Config:  map[string]string{"webhook-url": "from-config", "empty": ""},
+	})
+	for key, want := range map[string]string{
+		EnvVersion:                  "1.2.0",
+		EnvDryRun:                   "false",
+		EnvChangelog:                "",
+		EnvPackageName:              "",
+		"SEMREL_PLUGIN_WEBHOOK_URL": "from-config",
+		"SEMREL_PLUGIN_TOKEN":       "secret",
+		"SEMREL_PLUGIN_EMPTY":       "env-empty",
+		"SEMREL_PLUGIN_MISSING":     "",
+		"GITHUB_TOKEN":              "gh",
+	} {
+		if got := getenv(key); got != want {
+			t.Errorf("Getenv(rc)(%q) = %q, want %q", key, got, want)
+		}
+	}
+	if got := Getenv(nil)(EnvVersion); got != "" {
+		t.Errorf("Getenv(nil)(SEMREL_VERSION) = %q", got)
+	}
+}
+
+func TestRunWithoutCookie(t *testing.T) {
+	p := Plugin{Name: "demo", Version: "1.0.0", SupportsDryRun: true, Hooks: struct {
+		semrelv1.UnimplementedHooksPluginServer
+	}{}}
+	tests := []struct {
+		args               []string
+		code               int
+		stdout, stderrPart string
+	}{
+		{[]string{"--version"}, 0, "demo 1.0.0\n", ""},
+		{[]string{"version"}, 0, "demo 1.0.0\n", ""},
+		{[]string{"--info"}, 0, `{"name":"demo","version":"1.0.0","categories":["PLUGIN_CATEGORY_HOOKS"],"schema_version":1,"supports_dry_run":true}` + "\n", ""},
+		{nil, 2, "", "demo is a semrel plugin and speaks the gRPC plugin protocol (ADR-001). Run it through semrel, e.g. 'semrel plugin call <path>'.\n"},
+		{[]string{"--version", "x"}, 2, "", "semrel plugin call"},
+	}
+	for _, tt := range tests {
+		var stdout, stderr strings.Builder
+		code := runWithoutCookie(p, tt.args, &stdout, &stderr)
+		if code != tt.code || stdout.String() != tt.stdout || !strings.Contains(stderr.String(), tt.stderrPart) {
+			t.Errorf("args %q: code %d, stdout %q, stderr %q", tt.args, code, stdout.String(), stderr.String())
+		}
 	}
 }
 

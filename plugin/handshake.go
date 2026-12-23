@@ -23,10 +23,9 @@ const ProtocolVersionsEnv = "PLUGIN_PROTOCOL_VERSIONS"
 // handshake line.
 const goPluginCoreProtocolVersion = "1"
 
-// HandshakeEnv returns the extra environment a host adds to the legacy plugin
-// environment to request gRPC mode: the magic cookie
-// (SEMREL_PLUGIN=semrel-v1) and PLUGIN_PROTOCOL_VERSIONS. Plugins built
-// without the semrel SDK ignore both and run their legacy env code path.
+// HandshakeEnv returns the extra environment a host adds to the plugin
+// process environment to start it as a gRPC plugin: the magic cookie
+// (SEMREL_PLUGIN=semrel-v1) and PLUGIN_PROTOCOL_VERSIONS.
 func HandshakeEnv() []string {
 	return []string{
 		HandshakeConfig.MagicCookieKey + "=" + HandshakeConfig.MagicCookieValue,
@@ -43,14 +42,14 @@ func HandshakeEnv() []string {
 // (core protocol 1, app protocol HandshakeConfig.ProtocolVersion, unix or tcp
 // network, any address, protocol grpc, optional trailing fields that are
 // ignored). A trailing "\n" or "\r\n" is allowed. Any other line means the
-// binary is a legacy plugin that is already running its env-protocol logic;
-// the host must then treat the line as regular plugin output.
+// binary does not speak the semrel gRPC plugin protocol (ADR-001); the host
+// should stop it and report the (truncated) line in its error.
 //
 // The returned ReattachConfig has Protocol, ProtocolVersion and Addr set. The
 // caller must set Pid to the started process' pid (cmd.Process.Pid) before
 // passing it to NewReattachClientConfig. "Sniff then reattach" sequence:
 //
-//	cmd.Env = append(legacyEnv, plugin.HandshakeEnv()...)
+//	cmd.Env = append(os.Environ(), plugin.HandshakeEnv()...)
 //	// cmd.Stdout: an os.Pipe write end; read the first line from the read end.
 //	// Reap the process concurrently (go cmd.Wait()): go-plugin's Kill waits
 //	// for the pid to disappear and a never-reaped zombie would block it.

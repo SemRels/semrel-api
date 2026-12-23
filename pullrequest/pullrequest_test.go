@@ -6,62 +6,99 @@
 package pullrequest
 
 import (
-	"errors"
 	"reflect"
-	"strings"
 	"testing"
+
+	semrelv1 "github.com/SemRels/semrel-api/api/gen/v1"
+	"google.golang.org/protobuf/proto"
 )
 
-func lookupFrom(env []string) func(string) (string, bool) {
-	m := map[string]string{}
-	for _, kv := range env {
-		k, v, _ := strings.Cut(kv, "=")
-		m[k] = v
+func TestUpsertRequestRoundTrip(t *testing.T) {
+	rc := &semrelv1.ReleaseContext{Version: "1.4.0"}
+	in := &semrelv1.UpsertPullRequestRequest{
+		Ctx:        rc,
+		HeadBranch: " semrel/release-main ",
+		BaseBranch: "main",
+		Title:      " chore(release): v1.4.0 ",
+		Body:       "body\n",
+		Labels:     []string{"release", " ", " autorelease "},
+		Draft:      true,
+		Version:    "v1.4.0",
 	}
-	return func(k string) (string, bool) {
-		v, ok := m[k]
-		return v, ok
+	req, err := RequestFromUpsert(in)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestRequestEnvironRoundTrip(t *testing.T) {
 	want := Request{
-		Operation: OperationUpsert,
-		Head:      "semrel/release-main",
-		Base:      "main",
-		Title:     "chore(release): v1.4.0",
-		Body:      "## v1.4.0\n\n- feat: x\n<!-- semrel:release-pr {} -->",
-		Labels:    []string{"release", "autorelease: pending"},
-		Draft:     true,
-		Version:   "v1.4.0",
+		Operation: OperationUpsert, Head: "semrel/release-main", Base: "main",
+		Title: "chore(release): v1.4.0", Body: "body\n",
+		Labels: []string{"release", "autorelease"}, Draft: true, Version: "v1.4.0",
 	}
-	got, ok, err := RequestFromEnv(lookupFrom(want.Environ()))
-	if err != nil || !ok {
-		t.Fatalf("RequestFromEnv: ok=%v err=%v", ok, err)
+	if !reflect.DeepEqual(req, want) {
+		t.Fatalf("got %#v\nwant %#v", req, want)
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("round trip mismatch:\n got %#v\nwant %#v", got, want)
+	back := req.UpsertProto(rc)
+	if back.GetCtx() != rc || back.GetHeadBranch() != want.Head || !reflect.DeepEqual(back.GetLabels(), want.Labels) || !back.GetDraft() {
+		t.Fatalf("UpsertProto = %v", back)
+	}
+	if _, err := RequestFromUpsert(&semrelv1.UpsertPullRequestRequest{HeadBranch: "a", BaseBranch: "b"}); err == nil {
+		t.Fatal("upsert without title should fail")
 	}
 }
 
-func TestRequestFromEnvWithoutOperation(t *testing.T) {
-	_, ok, err := RequestFromEnv(lookupFrom([]string{EnvHead + "=x"}))
-	if ok || err != nil {
-		t.Fatalf("expected no operation, got ok=%v err=%v", ok, err)
+func TestCloseRequestRoundTrip(t *testing.T) {
+	req, err := RequestFromClose(&semrelv1.ClosePullRequestRequest{HeadBranch: "semrel/release-main", BaseBranch: "main", Comment: "superseded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Request{Operation: OperationClose, Head: "semrel/release-main", Base: "main", Comment: "superseded"}
+	if !reflect.DeepEqual(req, want) {
+		t.Fatalf("got %#v", req)
+	}
+	if got := req.CloseProto(nil); got.GetComment() != "superseded" || got.GetBaseBranch() != "main" {
+		t.Fatalf("CloseProto = %v", got)
+	}
+	if _, err := RequestFromClose(&semrelv1.ClosePullRequestRequest{HeadBranch: "main", BaseBranch: "main"}); err == nil {
+		t.Fatal("close with head == base should fail")
 	}
 }
 
-func TestRequestFromEnvCommaLabels(t *testing.T) {
-	env := []string{
-		EnvOperation + "=close-pull-request", EnvHead + "=rel", EnvBase + "=main",
-		EnvLabels + "= a, ,b ",
+func TestActionProto(t *testing.T) {
+	for _, a := range []Action{ActionCreated, ActionUpdated, ActionUnchanged, ActionClosed, ActionNone} {
+		p := a.Proto()
+		if p == semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNSPECIFIED {
+			t.Fatalf("%s maps to UNSPECIFIED", a)
+		}
+		if got := ActionFromProto(p); got != a {
+			t.Fatalf("ActionFromProto(%v) = %q, want %q", p, got, a)
+		}
 	}
-	got, ok, err := RequestFromEnv(lookupFrom(env))
-	if err != nil || !ok {
-		t.Fatalf("ok=%v err=%v", ok, err)
+	if got := Action("merged").Proto(); got != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNSPECIFIED {
+		t.Fatalf("unknown action = %v", got)
 	}
-	if !reflect.DeepEqual(got.Labels, []string{"a", "b"}) {
-		t.Fatalf("labels = %#v", got.Labels)
+	if got := ActionFromProto(semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNSPECIFIED); got != "" {
+		t.Fatalf("UNSPECIFIED = %q", got)
+	}
+}
+
+func TestResponses(t *testing.T) {
+	req := Request{Operation: OperationUpsert, Head: "semrel/release-main", Base: "main", Title: "t", Draft: true}
+	res := Result{Action: ActionCreated, Number: 42, URL: "https://example.test/pr/42", State: "open"}
+	resp := UpsertResponse(req, res)
+	wantPR := &semrelv1.PullRequest{Number: 42, Url: res.URL, HeadBranch: req.Head, BaseBranch: req.Base, Title: "t", State: "open", Draft: true}
+	if !proto.Equal(resp.GetPullRequest(), wantPR) || resp.GetAction() != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_CREATED {
+		t.Fatalf("UpsertResponse = %v", resp)
+	}
+	if got := ResultFromProto(resp.GetPullRequest(), resp.GetAction()); got != res {
+		t.Fatalf("ResultFromProto = %#v", got)
+	}
+
+	none := CloseResponse(Request{Operation: OperationClose, Head: "a", Base: "b"}, Result{Action: ActionNone})
+	if none.GetPullRequest() != nil || none.GetAction() != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_NONE {
+		t.Fatalf("CloseResponse(none) = %v", none)
+	}
+	if got := ResultFromProto(nil, none.GetAction()); got != (Result{Action: ActionNone}) {
+		t.Fatalf("ResultFromProto(nil) = %#v", got)
 	}
 }
 
@@ -80,31 +117,5 @@ func TestValidate(t *testing.T) {
 	}
 	if err := (Request{Operation: OperationClose, Head: "a", Base: "b"}).Validate(); err != nil {
 		t.Fatalf("close request without title should be valid: %v", err)
-	}
-}
-
-func TestResultRoundTrip(t *testing.T) {
-	want := Result{Action: ActionCreated, Number: 42, URL: "https://example.test/pr/42", State: "open"}
-	stdout := "some log\n" + FormatResult(want) + "\ntrailing\n"
-	got, err := ParseResult(stdout)
-	if err != nil {
-		t.Fatalf("ParseResult: %v", err)
-	}
-	if got != want {
-		t.Fatalf("got %#v want %#v", got, want)
-	}
-}
-
-func TestParseResultUnsupported(t *testing.T) {
-	if _, err := ParseResult("release_url=https://x\n"); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported, got %v", err)
-	}
-}
-
-func TestParseResultInvalid(t *testing.T) {
-	for _, out := range []string{ResultPrefix + "{", ResultPrefix + "{}"} {
-		if _, err := ParseResult(out); err == nil || errors.Is(err, ErrUnsupported) {
-			t.Fatalf("%q: expected parse error, got %v", out, err)
-		}
 	}
 }
